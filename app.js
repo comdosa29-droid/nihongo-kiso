@@ -7,10 +7,10 @@ const store = {
   set(k, v) { try { localStorage.setItem('jt.' + k, JSON.stringify(v)); } catch {} },
 };
 const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-const APP_VER = '4';
-const DEFAULT_SET = { count: 20, speed: 'normal', repeat: 1, showKo: true, showMean: true, strict: 'normal', auto: true, wait: 10, order: 'seq', voice: '', mic: IOS ? 'tap' : 'auto', diag: true };
+const APP_VER = '5';
+const DEFAULT_SET = { count: 20, speed: 'normal', repeat: 1, showKo: true, showMean: true, strict: 'normal', auto: true, wait: 10, order: 'seq', voice: '', mic: 'auto', diag: true, grade: 'off' };
 let settings = Object.assign({}, DEFAULT_SET, store.get('settings', {}));
-if (store.get('ver', '') !== APP_VER) { if (IOS) settings.mic = 'tap'; settings.diag = true; store.set('ver', APP_VER); store.set('settings', settings); }
+if (store.get('ver', '') !== APP_VER) { settings.mic = 'auto'; settings.grade = 'off'; settings.diag = true; store.set('ver', APP_VER); store.set('settings', settings); }
 let progress = store.get('progress', {});   // { unitId: { done: [setIdx...], best: {mode: score} } }
 let wrong = store.get('wrong', {});         // { 'unit:idx:part': {unit, idx, part, at} }
 let srs = store.get('srs', {});             // { 'unit:idx:part': { step, due } }
@@ -156,7 +156,8 @@ function renderSettings() {
     <div class="set"><label>말하기 속도</label>${seg('speed', [['slow', '느리게'], ['normal', '보통']])}</div>
     <div class="set"><label>튜터가 문장을 읽는 횟수</label>${seg('repeat', [[1, '1번'], [2, '2번'], [3, '3번']])}</div>
     <div class="set"><label>화면 표시</label>${sw('showKo', '한글 발음')}${sw('showMean', '뜻')}<div class="hint">익숙해지면 하나씩 꺼 보세요. 일본어는 항상 보여요.</div></div>
-    <div class="set"><label>채점 기준</label>${seg('strict', [['easy', '너그럽게'], ['normal', '보통'], ['strict', '엄격하게']])}</div>
+    <div class="set"><label>발음 채점</label>${seg('grade', [['off', '채점 안 함'], ['on', '채점하기']])}<div class="hint">'채점 안 함'이면 말소리가 들리거나 말할 시간이 지나면 바로 다음 문장으로 넘어가요.</div></div>
+    <div class="set"><label>채점 기준 (채점할 때만)</label>${seg('strict', [['easy', '너그럽게'], ['normal', '보통'], ['strict', '엄격하게']])}</div>
     <div class="set"><label>진행 방식</label>${sw('auto', '맞히면 자동으로 다음 문장')}</div>
     <div class="set"><label>마이크 켜는 방식</label>${seg('mic', [['auto', '자동으로'], ['tap', '누르고 말하기']])}<div class="hint">아이폰에서 첫 문장만 알아듣고 그다음부터 못 알아들으면 '누르고 말하기'를 고르세요. 하나가 말한 뒤 🎤 버튼을 한 번 누르고 말하면 됩니다.</div></div>
     <div class="set"><label>대답 기다리는 시간</label>${seg('wait', [[5, '5초'], [10, '10초'], [15, '15초']])}</div>
@@ -309,7 +310,8 @@ function listenNow(fromTap) {
   const token = {}; S.listenToken = token;
   let handled = false, latest = '', alts = [], quiet, started = false, gotAudio = false, gotResult = false;
   const t0 = Date.now();
-  const maxT = setTimeout(() => decide(), settings.wait * 1000 + 800);
+  const sayMs = Math.max(3500, ((it.expect[0] && it.expect[0].kana) || '').length * 220 + 3000);
+  const maxT = setTimeout(() => decide(), settings.grade === 'off' ? Math.min(sayMs, settings.wait * 1000 + 800) : settings.wait * 1000 + 800);
   // 켜지지 않으면: 다음엔 인식기를 새로 만들어 본다
   const watch = setTimeout(() => {
     if (handled || started || gotResult) return;
@@ -326,6 +328,11 @@ function listenNow(fromTap) {
   function decide() {
     if (handled) return; handled = true; clean(); shut();
     if (!mine()) return;
+    if (settings.grade === 'off') {
+      S.heard = latest.trim() ? '들린 말: ' + latest : '';
+      S.phase = 'judge'; setStatus(latest.trim() ? '좋아요!' : '다음 문장으로 가요', 'good');
+      return afterAnswer(0, 'good', 1);
+    }
     if (!latest.trim()) return onSilence();
     judge(alts.length ? alts : [latest]);
   }
@@ -344,6 +351,7 @@ function listenNow(fromTap) {
       latest = text; alts = list.length ? list : [text];
       S.heard = text; renderSession();
       clearTimeout(quiet);
+      if (settings.grade === 'off') { quiet = setTimeout(decide, 900); return; }
       const ok = alts.some(a => grade(a, it.expect).score >= TH[settings.strict][0]);
       quiet = setTimeout(decide, ok ? 500 : 1300);
     },
@@ -362,6 +370,11 @@ function listenNow(fromTap) {
       if (!started) { diag('꺼짐(이전)'); return; } // 켜지기 전의 꺼짐은 앞 차례 것
       diag('꺼짐');
       if (handled) return;
+      if (settings.grade === 'off') {
+        // 아이폰은 말이 끝나면 꺼진다. 말한 시간이 너무 짧으면 남은 말할 시간을 마저 기다린다
+        if (latest.trim() || Date.now() - t0 > 1500) return decide();
+        return; // maxT가 넘겨 준다
+      }
       if (!latest.trim() && S && S.tapMode) { handled = true; clean(); S.phase = 'paused'; return setStatus('못 알아들었어요. 🎤 다시 누르고 말해 주세요', 'bad'); }
       if (!latest.trim() && Date.now() - t0 < settings.wait * 1000) { handled = true; clean(); return listen(400); }
       decide();
