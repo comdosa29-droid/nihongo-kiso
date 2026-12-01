@@ -7,10 +7,10 @@ const store = {
   set(k, v) { try { localStorage.setItem('jt.' + k, JSON.stringify(v)); } catch {} },
 };
 const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-const APP_VER = '6';
+const APP_VER = '7';
 const DEFAULT_SET = { count: 20, speed: 'normal', repeat: 1, showKo: true, showMean: true, strict: 'normal', auto: true, wait: 10, order: 'seq', voice: '', mic: 'auto', diag: true, grade: 'on' };
 let settings = Object.assign({}, DEFAULT_SET, store.get('settings', {}));
-if (store.get('ver', '') !== APP_VER) { settings.grade = 'on'; settings.diag = true; store.set('ver', APP_VER); store.set('settings', settings); }
+if (store.get('ver', '') !== APP_VER) { settings.grade = 'on'; settings.mic = 'auto'; settings.diag = true; store.set('ver', APP_VER); store.set('settings', settings); }
 let progress = store.get('progress', {});   // { unitId: { done: [setIdx...], best: {mode: score} } }
 let wrong = store.get('wrong', {});         // { 'unit:idx:part': {unit, idx, part, at} }
 let srs = store.get('srs', {});             // { 'unit:idx:part': { step, due } }
@@ -275,7 +275,8 @@ async function runItem(firstSpoken) {
 let REC = null, recLive = false, recEndWait = [], H = {};
 function makeRec() {
   const r = new Recog();
-  r.lang = 'ja-JP'; r.continuous = !IOS; r.interimResults = true; r.maxAlternatives = 3;
+  // 진단 결과(iOS 18.7): 연속 듣기 모드여야 두 번째 인식기부터도 글자가 돌아온다
+  r.lang = 'ja-JP'; r.continuous = true; r.interimResults = true; r.maxAlternatives = IOS ? 1 : 3;
   r.onstart = () => { if (REC === r) recLive = true; H.start?.(); };
   r.onaudiostart = () => H.audio?.();
   r.onspeechstart = () => H.audio?.();
@@ -352,7 +353,9 @@ function listenNow(fromTap) {
       S.heard = text; renderSession();
       clearTimeout(quiet);
       if (settings.grade === 'off') { quiet = setTimeout(decide, 900); return; }
+      const fin = e.results[e.results.length - 1].isFinal;
       const ok = alts.some(a => grade(a, it.expect).score >= TH[settings.strict][0]);
+      if (fin) { quiet = setTimeout(decide, ok ? 200 : 700); return; }
       quiet = setTimeout(decide, ok ? 500 : 1300);
     },
     error(e) {
