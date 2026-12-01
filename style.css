@@ -91,3 +91,5 @@ select { width: 100%; padding: 12px; border-radius: 12px; border: 0; background:
 .pill.on { background: var(--ink); color: #fff; }
 .note { font-size: 13px; color: var(--faint); text-align: center; margin-top: 10px; line-height: 1.5; }
 .empty { text-align: center; color: var(--sub); padding: 30px 10px; line-height: 1.6; }
+
+.diag{margin-top:8px;font-size:11px;line-height:1.5;color:#9aa0a6;word-break:keep-all}

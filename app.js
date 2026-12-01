@@ -6,8 +6,11 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem('jt.' + k); return v ? JSON.parse(v) : d; } catch { return d; } },
   set(k, v) { try { localStorage.setItem('jt.' + k, JSON.stringify(v)); } catch {} },
 };
-const DEFAULT_SET = { count: 20, speed: 'normal', repeat: 1, showKo: true, showMean: true, strict: 'normal', auto: true, wait: 10, order: 'seq', voice: '', mic: 'auto' };
+const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const APP_VER = '3';
+const DEFAULT_SET = { count: 20, speed: 'normal', repeat: 1, showKo: true, showMean: true, strict: 'normal', auto: true, wait: 10, order: 'seq', voice: '', mic: IOS ? 'tap' : 'auto', diag: true };
 let settings = Object.assign({}, DEFAULT_SET, store.get('settings', {}));
+if (store.get('ver', '') !== APP_VER) { if (IOS) settings.mic = 'tap'; settings.diag = true; store.set('ver', APP_VER); store.set('settings', settings); }
 let progress = store.get('progress', {});   // { unitId: { done: [setIdx...], best: {mode: score} } }
 let wrong = store.get('wrong', {});         // { 'unit:idx:part': {unit, idx, part, at} }
 let srs = store.get('srs', {});             // { 'unit:idx:part': { step, due } }
@@ -160,6 +163,7 @@ function renderSettings() {
     <div class="set"><label>문장 순서</label>${seg('order', [['seq', '차례대로'], ['shuffle', '섞기']])}</div>
     <div class="set"><label>튜터 목소리</label>${vo}<div style="height:8px"></div><button class="btn light" data-testvoice>목소리 들어 보기</button></div>
   </div>
+  <div class="card"><div class="set"><label>마이크 상태 표시</label>${sw('diag', '말하는 화면에 마이크 기록 보이기')}<div class="hint">안 넘어갈 때 이 기록을 캡처해서 보내 주면 원인을 찾기 쉬워요.</div></div><div class="hint">버전 ${APP_VER}${IOS ? ' · 아이폰' : ''}</div></div>
   <div class="card"><button class="btn light" data-reset style="color:var(--bad)">학습 기록 모두 지우기</button></div>`;
 }
 
@@ -233,6 +237,7 @@ function renderSession() {
     const showExpect = S.phase !== 'tutor' && it;
     panel = `<div class="status" style="color:${S.tone ? 'var(--' + S.tone + ')' : 'inherit'}">${S.phase === 'listen' ? `<span class="dot" style="background:${color()}"></span>` : ''}${esc(S.status)}</div>
       <div class="heard">${esc(S.heard)}</div>
+      ${settings.diag && S.diag && S.diag.length ? `<div class="diag">${S.diag.map(esc).join(' · ')}</div>` : ''}
       ${showExpect ? (it.lead ? `<div class="small" style="margin-top:6px">${it.lead}</div>` : '') + it.expect.map((l, k) => `<button class="expect ${S.manual ? 'tap' : ''}" data-pick="${k}"><div style="flex:1">${lineHtml(l, it.hide && S.phase !== 'judge')}</div><span class="spk" data-say-slow="${esc(l.jp)}">🔊</span></button>`).join('') : ''}
       ${S.phase === 'paused' ? `<div style="height:10px"></div><button class="btn" style="background:${color()}" data-mic>🎤 눌러서 말하기</button>` : ''}
       ${S.phase === 'next' ? `<div style="height:10px"></div><button class="btn" data-next>다음</button>` : ''}
@@ -277,18 +282,21 @@ function recIdle(ms = 1500) {
   });
 }
 function listen(delay = 450) { setTimeout(() => listenNow(), delay); }
-async function listenNow(fromTap) {
+function diag(t) { if (!S) return; S.diag = (S.diag || []).concat(((Date.now() - (S.dt0 || Date.now())) / 1000).toFixed(1) + 's ' + t).slice(-6); }
+function listenNow(fromTap) {
   if (!S || !S.alive) return;
   if (!Recog) { S.manual = true; S.phase = 'manual'; return setStatus('소리 내어 말한 뒤 문장을 누르세요'); }
   if (S.tapMode && !fromTap) { S.phase = 'paused'; return setStatus('🎤 버튼을 누르고 말해 주세요'); }
   S.cancel?.();
   stopSpeech();
-  await recIdle();
-  if (!S || !S.alive) return;
+  if (recLive && !fromTap) { recIdle().then(() => listenNow(fromTap)); return; }
+  if (recLive) { try { REC.abort(); } catch {} recLive = false; } // 탭: 기다리지 않고 바로 켠다(아이폰은 누른 순간에만 허락)
+  S.dt0 = Date.now(); S.diag = [];
+  diag(fromTap ? '탭으로 시작' : '자동 시작');
   const it = S.items[S.i];
   const token = {}; S.listenToken = token;
   const r = new Recog(); REC = r;
-  r.lang = 'ja-JP'; r.continuous = true; r.interimResults = true; r.maxAlternatives = 3;
+  r.lang = 'ja-JP'; r.continuous = !IOS; r.interimResults = true; r.maxAlternatives = 3;
   let handled = false, latest = '', alts = [], quiet, gotAudio = false, gotResult = false;
   const t0 = Date.now();
   const maxT = setTimeout(() => decide(), settings.wait * 1000 + 800);
@@ -314,10 +322,12 @@ async function listenNow(fromTap) {
   }
   S.decide = decide;
   S.cancel = () => { if (handled) return; handled = true; clean(); shut(); };
-  r.onaudiostart = () => { gotAudio = true; };
-  r.onspeechstart = () => { gotAudio = true; };
+  r.onstart = () => diag('켜짐');
+  r.onaudiostart = () => { gotAudio = true; diag('마이크 열림'); };
+  r.onspeechstart = () => { gotAudio = true; diag('말소리 감지'); };
   r.onresult = e => {
     if (handled) return;
+    if (!gotResult) diag('글자 받음');
     gotResult = true; gotAudio = true; S.restarts = 0;
     let text = ''; for (let k = 0; k < e.results.length; k++) text += e.results[k][0].transcript;
     const last = e.results[e.results.length - 1]; const prefix = text.slice(0, text.length - last[0].transcript.length);
@@ -329,6 +339,7 @@ async function listenNow(fromTap) {
     quiet = setTimeout(decide, ok ? 500 : 1300);
   };
   r.onerror = e => {
+    diag('오류: ' + e.error);
     if (handled) return;
     if (['not-allowed', 'service-not-allowed'].includes(e.error)) {
       handled = true; clean();
@@ -340,9 +351,11 @@ async function listenNow(fromTap) {
     // no-speech, aborted, network 등은 end에서 처리
   };
   r.onend = () => {
+    diag('꺼짐');
     if (REC === r) recEnded();
     if (handled) return;
     // 아이폰은 말을 안 했는데도 금방 끝나 버릴 때가 있다 → 조용히 다시 연다
+    if (!latest.trim() && S && S.tapMode) { handled = true; clean(); S.phase = 'paused'; return setStatus('못 알아들었어요. 🎤 다시 누르고 말해 주세요', 'bad'); }
     if (!latest.trim() && Date.now() - t0 < settings.wait * 1000) return restart('early');
     decide();
   };
