@@ -7,7 +7,7 @@ const store = {
   set(k, v) { try { localStorage.setItem('jt.' + k, JSON.stringify(v)); } catch {} },
 };
 const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-const APP_VER = '8';
+const APP_VER = '9';
 const DEFAULT_SET = { count: 20, speed: 'normal', repeat: 1, showKo: true, showMean: true, strict: 'normal', auto: true, wait: 10, order: 'seq', voice: '', mic: 'auto', diag: true, grade: 'on' };
 let settings = Object.assign({}, DEFAULT_SET, store.get('settings', {}));
 if (store.get('ver', '') !== APP_VER) { settings.grade = 'on'; settings.mic = 'auto'; settings.diag = true; store.set('ver', APP_VER); store.set('settings', settings); }
@@ -70,19 +70,43 @@ function pickVoice() {
   if (!voices.length) loadVoices();
   return voices.find(v => v.name === settings.voice) || voices.find(v => /Kyoko|Otoya|O-Ren|Google 日本語/.test(v.name)) || voices[0] || null;
 }
+// 아이폰 소리: 무음 스위치를 무시하고 스피커로 나오게 (iOS 16.4+ audioSession)
+function audioMode(type) { try { if (navigator.audioSession && navigator.audioSession.type !== type) navigator.audioSession.type = type; } catch {} }
+function speakOnce(t, slow, end) {
+  const u = new SpeechSynthesisUtterance(t); u.lang = 'ja-JP';
+  const v = pickVoice(); if (v) u.voice = v;
+  u.rate = slow || settings.speed === 'slow' ? 0.7 : 0.9; u.volume = 1;
+  let began = false;
+  u.onstart = () => { began = true; diag('음성 시작'); };
+  u.onend = () => { diag('음성 끝'); end(); };
+  u.onerror = e => { diag('음성 오류: ' + (e && e.error)); end(); };
+  try { speechSynthesis.resume(); } catch {}
+  speechSynthesis.speak(u);
+  return () => began;
+}
 function speak(text, slow = false) {
   return new Promise(res => {
     const t = text.replace(/（이름）/g, 'キム');
     if (!('speechSynthesis' in window)) return res();
-    let done = false; const end = () => { if (!done) { done = true; clearTimeout(tm); res(); } };
-    const tm = setTimeout(end, t.length * 380 + 2500);
-    try {
-      speechSynthesis.cancel();
-      const u = new SpeechSynthesisUtterance(t); u.lang = 'ja-JP';
-      const v = pickVoice(); if (v) u.voice = v;
-      u.rate = slow || settings.speed === 'slow' ? 0.7 : 0.9;
-      u.onend = end; u.onerror = end; speechSynthesis.speak(u);
-    } catch { end(); }
+    let done = false; const end = () => { if (!done) { done = true; clearTimeout(tm); clearTimeout(chk); res(); } };
+    const tm = setTimeout(end, t.length * 380 + 4000);
+    let chk;
+    const go = () => {
+      try {
+        audioMode('playback');
+        const busy = speechSynthesis.speaking || speechSynthesis.pending;
+        if (busy) speechSynthesis.cancel();
+        const run = () => {
+          const began = speakOnce(t, slow, end);
+          // 아이폰이 가끔 말을 삼킨다 → 1.5초 안에 시작 안 하면 한 번 더
+          chk = setTimeout(() => { if (!began() && !done) { diag('음성 재시도'); try { speechSynthesis.cancel(); } catch {} setTimeout(() => { if (!done) speakOnce(t, slow, end); }, 150); } }, 1500);
+        };
+        if (busy) setTimeout(run, 120); else run();
+      } catch { end(); }
+    };
+    // 마이크가 아직 켜져 있으면 끄고 나서 말한다(켜진 채로는 소리가 안 나거나 아주 작다)
+    if (recLive) { try { REC && REC.abort(); } catch {} recIdle(800).then(() => setTimeout(go, 200)); }
+    else go();
   });
 }
 const stopSpeech = () => { try { speechSynthesis.cancel(); } catch {} };
@@ -294,7 +318,7 @@ function recIdle(ms = 1500) {
   });
 }
 function listen(delay = 450) { setTimeout(() => listenNow(), delay); }
-function diag(t) { if (!S) return; S.diag = (S.diag || []).concat(((Date.now() - (S.dt0 || Date.now())) / 1000).toFixed(1) + 's ' + t).slice(-7); if (settings.diag && S.phase === 'listen') renderSession(); }
+function diag(t) { if (!S) return; S.diag = (S.diag || []).concat(((Date.now() - (S.dt0 || Date.now())) / 1000).toFixed(1) + 's ' + t).slice(-7); if (settings.diag && S.phase !== 'idle' && S.phase !== 'done') renderSession(); }
 function listenNow(fromTap) {
   if (!S || !S.alive) return;
   if (!Recog) { S.manual = true; S.phase = 'manual'; return setStatus('소리 내어 말한 뒤 문장을 누르세요'); }
@@ -302,7 +326,7 @@ function listenNow(fromTap) {
   S.cancel?.();
   stopSpeech();
   if (recLive && !fromTap) { recIdle().then(() => listenNow(fromTap)); return; }
-  S.dt0 = Date.now(); S.diag = [];
+  S.dt0 = Date.now();
   diag((fromTap ? '탭' : '자동') + ' · ' + (S.fresh ? '새 인식기' : '같은 인식기'));
   if (!REC || S.fresh) { try { REC && REC.abort(); } catch {} REC = makeRec(); recLive = false; S.fresh = false; }
   const r = REC;
@@ -395,6 +419,7 @@ function listenNow(fromTap) {
     },
   };
   S.phase = 'listen'; S.heard = ''; S.status = "말해 보세요. 다 말하면 '다 말했어요'를 누르세요"; S.tone = '';
+  audioMode('play-and-record');
   try { r.start(); recLive = true; diag('start 호출'); }
   catch (e) {
     diag('start 실패: ' + (e && e.name));
