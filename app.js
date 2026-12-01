@@ -7,7 +7,7 @@ const store = {
   set(k, v) { try { localStorage.setItem('jt.' + k, JSON.stringify(v)); } catch {} },
 };
 const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-const APP_VER = '3';
+const APP_VER = '4';
 const DEFAULT_SET = { count: 20, speed: 'normal', repeat: 1, showKo: true, showMean: true, strict: 'normal', auto: true, wait: 10, order: 'seq', voice: '', mic: IOS ? 'tap' : 'auto', diag: true };
 let settings = Object.assign({}, DEFAULT_SET, store.get('settings', {}));
 if (store.get('ver', '') !== APP_VER) { if (IOS) settings.mic = 'tap'; settings.diag = true; store.set('ver', APP_VER); store.set('settings', settings); }
@@ -212,7 +212,7 @@ function itemsFromKeys(keys) {
 let S = null; // 현재 세션
 function startSession(items, meta) {
   if (!items.length) return;
-  S = { items, i: 0, msgs: [], scores: [], meta, phase: 'idle', heard: '', status: '', tone: '', manual: !Recog, alive: true, tries: 0, silent: 0, cancel: null, decide: null, tapMode: settings.mic === 'tap', restarts: 0, autoFail: 0, listenToken: null };
+  S = { items, i: 0, msgs: [], scores: [], meta, phase: 'idle', heard: '', status: '', tone: '', manual: !Recog, alive: true, tries: 0, silent: 0, cancel: null, decide: null, tapMode: settings.mic === 'tap', fresh: false, restarts: 0, autoFail: 0, listenToken: null };
   view = { name: 'session', prev: view };
   renderSession();
 }
@@ -270,19 +270,30 @@ async function runItem(firstSpoken) {
   if (S.manual) { S.phase = 'manual'; return setStatus('소리 내어 말한 뒤 문장을 누르세요'); }
   listen();
 }
-// 아이폰 사파리: 인식기는 한 번에 하나만. 이전 것이 완전히 끝난(end) 뒤에 새로 시작해야 다음 문장도 들린다.
-let REC = null, recLive = false, recEndWait = [];
+// 아이폰 사파리: 인식기를 새로 만들면 두 번째부터 안 켜지는 경우가 있다 → 하나를 만들어 계속 다시 쓴다.
+let REC = null, recLive = false, recEndWait = [], H = {};
+function makeRec() {
+  const r = new Recog();
+  r.lang = 'ja-JP'; r.continuous = !IOS; r.interimResults = true; r.maxAlternatives = 3;
+  r.onstart = () => { if (REC === r) recLive = true; H.start?.(); };
+  r.onaudiostart = () => H.audio?.();
+  r.onspeechstart = () => H.audio?.();
+  r.onresult = e => H.result?.(e);
+  r.onerror = e => H.error?.(e);
+  r.onend = () => { if (REC === r) recEnded(); H.end?.(); };
+  return r;
+}
 function recEnded() { recLive = false; const w = recEndWait; recEndWait = []; w.forEach(f => f()); }
 function recIdle(ms = 1500) {
   if (!recLive || !REC) return Promise.resolve();
   return new Promise(res => {
     const t = setTimeout(() => { recLive = false; res(); }, ms);
     recEndWait.push(() => { clearTimeout(t); res(); });
-    try { REC.stop(); } catch { try { REC.abort(); } catch {} }
+    try { REC.abort(); } catch {}
   });
 }
 function listen(delay = 450) { setTimeout(() => listenNow(), delay); }
-function diag(t) { if (!S) return; S.diag = (S.diag || []).concat(((Date.now() - (S.dt0 || Date.now())) / 1000).toFixed(1) + 's ' + t).slice(-6); }
+function diag(t) { if (!S) return; S.diag = (S.diag || []).concat(((Date.now() - (S.dt0 || Date.now())) / 1000).toFixed(1) + 's ' + t).slice(-7); if (settings.diag && S.phase === 'listen') renderSession(); }
 function listenNow(fromTap) {
   if (!S || !S.alive) return;
   if (!Recog) { S.manual = true; S.phase = 'manual'; return setStatus('소리 내어 말한 뒤 문장을 누르세요'); }
@@ -290,77 +301,81 @@ function listenNow(fromTap) {
   S.cancel?.();
   stopSpeech();
   if (recLive && !fromTap) { recIdle().then(() => listenNow(fromTap)); return; }
-  if (recLive) { try { REC.abort(); } catch {} recLive = false; } // 탭: 기다리지 않고 바로 켠다(아이폰은 누른 순간에만 허락)
   S.dt0 = Date.now(); S.diag = [];
-  diag(fromTap ? '탭으로 시작' : '자동 시작');
+  diag((fromTap ? '탭' : '자동') + ' · ' + (S.fresh ? '새 인식기' : '같은 인식기'));
+  if (!REC || S.fresh) { try { REC && REC.abort(); } catch {} REC = makeRec(); recLive = false; S.fresh = false; }
+  const r = REC;
   const it = S.items[S.i];
   const token = {}; S.listenToken = token;
-  const r = new Recog(); REC = r;
-  r.lang = 'ja-JP'; r.continuous = !IOS; r.interimResults = true; r.maxAlternatives = 3;
-  let handled = false, latest = '', alts = [], quiet, gotAudio = false, gotResult = false;
+  let handled = false, latest = '', alts = [], quiet, started = false, gotAudio = false, gotResult = false;
   const t0 = Date.now();
   const maxT = setTimeout(() => decide(), settings.wait * 1000 + 800);
-  // 마이크가 실제로 안 열리면(오디오 이벤트 없음) 다시 연다
-  const watch = setTimeout(() => { if (!gotAudio && !gotResult && !handled) restart('noaudio'); }, 2500);
+  // 켜지지 않으면: 다음엔 인식기를 새로 만들어 본다
+  const watch = setTimeout(() => {
+    if (handled || started || gotResult) return;
+    diag('안 켜짐'); S.fresh = true; handled = true; clean(); try { r.abort(); } catch {}
+    S.restarts = (S.restarts || 0) + 1;
+    if (!S.tapMode && S.restarts <= 2) return listen(500);
+    S.restarts = 0;
+    if (!S.tapMode) return toTapMode();
+    S.phase = 'paused'; setStatus('마이크가 안 켜졌어요. 🎤 한 번 더 눌러 주세요', 'bad');
+  }, 2000);
   const clean = () => { clearTimeout(quiet); clearTimeout(maxT); clearTimeout(watch); if (S && S.listenToken === token) S.cancel = S.decide = null; };
-  const shut = () => { try { r.stop(); } catch {} };
+  const shut = () => { try { r.abort(); } catch {} };
+  const mine = () => S && S.alive && S.listenToken === token;
   function decide() {
     if (handled) return; handled = true; clean(); shut();
-    if (!S || !S.alive || S.listenToken !== token) return;
+    if (!mine()) return;
     if (!latest.trim()) return onSilence();
-    S.autoFail = 0;
     judge(alts.length ? alts : [latest]);
-  }
-  function restart(why) {
-    if (handled) return; handled = true; clean(); shut();
-    if (!S || !S.alive || S.listenToken !== token) return;
-    S.restarts = (S.restarts || 0) + 1;
-    if (S.restarts > 2) { // 자동으로는 마이크가 안 열린다 → 누르고 말하기로 전환
-      S.restarts = 0; return toTapMode();
-    }
-    listen(500);
   }
   S.decide = decide;
   S.cancel = () => { if (handled) return; handled = true; clean(); shut(); };
-  r.onstart = () => diag('켜짐');
-  r.onaudiostart = () => { gotAudio = true; diag('마이크 열림'); };
-  r.onspeechstart = () => { gotAudio = true; diag('말소리 감지'); };
-  r.onresult = e => {
-    if (handled) return;
-    if (!gotResult) diag('글자 받음');
-    gotResult = true; gotAudio = true; S.restarts = 0;
-    let text = ''; for (let k = 0; k < e.results.length; k++) text += e.results[k][0].transcript;
-    const last = e.results[e.results.length - 1]; const prefix = text.slice(0, text.length - last[0].transcript.length);
-    const list = []; for (let a = 0; a < last.length; a++) list.push(prefix + last[a].transcript);
-    latest = text; alts = list.length ? list : [text];
-    S.heard = text; renderSession();
-    clearTimeout(quiet);
-    const ok = alts.some(a => grade(a, it.expect).score >= TH[settings.strict][0]);
-    quiet = setTimeout(decide, ok ? 500 : 1300);
+  H = {
+    start() { started = true; diag('켜짐'); },
+    audio() { if (!gotAudio) diag('마이크 열림'); gotAudio = true; },
+    result(e) {
+      if (handled) return;
+      if (!gotResult) diag('글자 받음');
+      started = gotResult = gotAudio = true; S.restarts = 0;
+      let text = ''; for (let k = 0; k < e.results.length; k++) text += e.results[k][0].transcript;
+      const last = e.results[e.results.length - 1]; const prefix = text.slice(0, text.length - last[0].transcript.length);
+      const list = []; for (let a = 0; a < last.length; a++) list.push(prefix + last[a].transcript);
+      latest = text; alts = list.length ? list : [text];
+      S.heard = text; renderSession();
+      clearTimeout(quiet);
+      const ok = alts.some(a => grade(a, it.expect).score >= TH[settings.strict][0]);
+      quiet = setTimeout(decide, ok ? 500 : 1300);
+    },
+    error(e) {
+      diag('오류: ' + e.error);
+      if (handled) return;
+      if (['not-allowed', 'service-not-allowed'].includes(e.error)) {
+        handled = true; clean();
+        if (!fromTap) return toTapMode();
+        S.manual = true; S.phase = 'manual';
+        return setStatus('마이크를 쓸 수 없어요. 설정 > Safari > 마이크를 허용하고, 설정 > 일반 > 키보드 > 받아쓰기를 켜 주세요');
+      }
+      if (e.error === 'audio-capture') { S.fresh = true; }
+    },
+    end() {
+      if (!started) { diag('꺼짐(이전)'); return; } // 켜지기 전의 꺼짐은 앞 차례 것
+      diag('꺼짐');
+      if (handled) return;
+      if (!latest.trim() && S && S.tapMode) { handled = true; clean(); S.phase = 'paused'; return setStatus('못 알아들었어요. 🎤 다시 누르고 말해 주세요', 'bad'); }
+      if (!latest.trim() && Date.now() - t0 < settings.wait * 1000) { handled = true; clean(); return listen(400); }
+      decide();
+    },
   };
-  r.onerror = e => {
-    diag('오류: ' + e.error);
-    if (handled) return;
-    if (['not-allowed', 'service-not-allowed'].includes(e.error)) {
-      handled = true; clean();
-      if (!fromTap) return toTapMode();
-      S.manual = true; S.phase = 'manual';
-      return setStatus('마이크를 쓸 수 없어요. 설정 > Safari > 마이크와 받아쓰기(설정 > 일반 > 키보드)를 켜 주세요');
-    }
-    if (e.error === 'audio-capture') return restart('capture');
-    // no-speech, aborted, network 등은 end에서 처리
-  };
-  r.onend = () => {
-    diag('꺼짐');
-    if (REC === r) recEnded();
-    if (handled) return;
-    // 아이폰은 말을 안 했는데도 금방 끝나 버릴 때가 있다 → 조용히 다시 연다
-    if (!latest.trim() && S && S.tapMode) { handled = true; clean(); S.phase = 'paused'; return setStatus('못 알아들었어요. 🎤 다시 누르고 말해 주세요', 'bad'); }
-    if (!latest.trim() && Date.now() - t0 < settings.wait * 1000) return restart('early');
-    decide();
-  };
-  try { r.start(); recLive = true; S.phase = 'listen'; S.heard = ''; setStatus('듣고 있어요. 일본어로 말해 보세요'); }
-  catch { handled = true; clean(); recLive = false; if (!fromTap) return toTapMode(); S.phase = 'paused'; setStatus('🎤 버튼을 누르고 말해 주세요'); }
+  S.phase = 'listen'; S.heard = ''; S.status = '듣고 있어요. 일본어로 말해 보세요'; S.tone = '';
+  try { r.start(); recLive = true; diag('start 호출'); }
+  catch (e) {
+    diag('start 실패: ' + (e && e.name));
+    // 아직 앞 차례가 안 끝났다 → 끊고 곧바로 다시, 그래도 안 되면 새 인식기
+    try { r.abort(); } catch {}
+    setTimeout(() => { if (handled || !mine()) return; try { r.start(); diag('다시 start'); } catch (e2) { diag('다시 실패: ' + (e2 && e2.name)); S.fresh = true; } }, 250);
+  }
+  renderSession();
 }
 function toTapMode() {
   S.tapMode = true;
