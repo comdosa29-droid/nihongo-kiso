@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>마이크 진단</title>
+<style>
+body{font-family:-apple-system,system-ui,sans-serif;margin:0;padding:18px;background:#f4f4f6;color:#111}
+h1{font-size:22px;margin:0 0 6px}p{margin:4px 0 14px;color:#555;font-size:15px;line-height:1.5}
+button{display:block;width:100%;padding:15px;margin:8px 0;border:0;border-radius:14px;font-size:17px;font-weight:700;background:#fff;color:#111;box-shadow:0 1px 3px #0001}
+button:disabled{opacity:.4}
+#now{font-size:20px;font-weight:800;text-align:center;padding:16px;border-radius:14px;background:#fff;margin:10px 0}
+#now.say{background:#FF4D6D;color:#fff}
+#sum{background:#111;color:#fff;border-radius:14px;padding:14px;font-size:14px;line-height:1.7;white-space:pre-wrap}
+#log{font-size:11px;color:#888;white-space:pre-wrap;margin-top:10px}
+</style></head><body>
+<h1>마이크 진단</h1>
+<p>버튼을 <b>위에서부터 하나씩</b> 눌러 주세요. 각 시험은 3번 반복해요. 화면이 <b>빨갛게 "지금 말하세요"</b>로 바뀔 때마다 <b>「こんにちは」</b>라고 말하면 돼요. 다 끝나면 아래 검은 상자를 캡처해서 보내 주세요.</p>
+<div id="now">대기 중</div>
+<button data-t="A">A. 지금 앱 방식 (일본어 음성 → 듣기)</button>
+<button data-t="B">B. 음성 없이 듣기만</button>
+<button data-t="C">C. 매번 새 인식기 (일본어 음성 → 듣기)</button>
+<button data-t="D">D. 삐 소리 → 듣기</button>
+<button data-t="E">E. 연속 듣기 모드 (일본어 음성 → 듣기)</button>
+<div id="sum">결과가 여기에 쌓여요</div>
+<div id="log"></div>
+<script>
+const R = window.SpeechRecognition || window.webkitSpeechRecognition;
+const $now = document.getElementById('now'), $sum = document.getElementById('sum'), $log = document.getElementById('log');
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const log = t => { $log.textContent = t + '\n' + $log.textContent.slice(0, 3000); };
+let shared = null, sumText = '';
+function now(t, say) { $now.textContent = t; $now.className = say ? 'say' : ''; }
+function speak(text) {
+  return new Promise(res => {
+    const u = new SpeechSynthesisUtterance(text); u.lang = 'ja-JP';
+    const v = speechSynthesis.getVoices().find(v => v.lang.startsWith('ja')); if (v) u.voice = v;
+    let done = false; const end = () => { if (!done) { done = true; res(); } };
+    u.onend = end; u.onerror = end; setTimeout(end, 4000);
+    speechSynthesis.cancel(); speechSynthesis.speak(u);
+  });
+}
+let actx = null;
+function beep() {
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = actx.createOscillator(), g = actx.createGain(); o.frequency.value = 880; g.gain.value = 0.2;
+    o.connect(g); g.connect(actx.destination); o.start(); o.stop(actx.currentTime + 0.4);
+  } catch (e) { log('beep 오류 ' + e); }
+  return sleep(700);
+}
+function once(t, round) {
+  return new Promise(res => {
+    let r;
+    if (t === 'C' || !shared || shared._t !== t) {
+      r = new R(); r.lang = 'ja-JP'; r.interimResults = true; r.maxAlternatives = 1; r.continuous = (t === 'E');
+      if (t !== 'C') { r._t = t; shared = r; }
+    } else r = shared;
+    const ev = []; let text = '', finished = false; const t0 = Date.now();
+    const mark = s => { ev.push(((Date.now() - t0) / 1000).toFixed(1) + s); log(t + round + ' ' + s); };
+    const fin = why => { if (finished) return; finished = true; clearTimeout(tm); mark(why); r.onresult = r.onend = r.onerror = r.onstart = r.onaudiostart = r.onspeechstart = null; try { r.abort(); } catch {} setTimeout(() => res({ text, ev }), 600); };
+    r.onstart = () => mark('켜짐'); r.onaudiostart = () => mark('마이크'); r.onspeechstart = () => mark('말소리');
+    r.onresult = e => { let s = ''; for (let k = 0; k < e.results.length; k++) s += e.results[k][0].transcript; if (!text) mark('글자'); text = s; now('들림: ' + s, true); if (e.results[e.results.length - 1].isFinal) setTimeout(() => fin('확정'), 300); };
+    r.onerror = e => { mark('오류:' + e.error); if (e.error === 'not-allowed' || e.error === 'service-not-allowed') fin('막힘'); };
+    r.onend = () => fin('꺼짐');
+    const tm = setTimeout(() => fin('시간끝'), 7000);
+    try { r.start(); } catch (e) { mark('start실패:' + e.name); fin('실패'); }
+    now(round + '/3 지금 말하세요: こんにちは', true);
+  });
+}
+async function run(t) {
+  document.querySelectorAll('button').forEach(b => b.disabled = true);
+  const out = [];
+  for (let i = 1; i <= 3; i++) {
+    if (t === 'B') { now(i + '/3 준비…'); await sleep(1200); }
+    else if (t === 'D') { now(i + '/3 삐 소리'); await beep(); }
+    else { now(i + '/3 하나가 말해요'); await speak('こんにちは'); await sleep(300); }
+    const r = await once(t, i);
+    out.push((r.text ? '✓ ' + r.text : '✗ 글자 없음') + '  [' + r.ev.join(' ') + ']');
+    await sleep(800);
+  }
+  sumText += t + ' ' + document.querySelector(`[data-t="${t}"]`).textContent.slice(3) + '\n' + out.map((x, k) => '  ' + (k + 1) + ') ' + x).join('\n') + '\n';
+  $sum.textContent = sumText + '\n' + navigator.userAgent.replace(/.*(iPhone OS [\d_]+).*/, '$1');
+  now('끝. 다음 버튼을 눌러 주세요');
+  document.querySelectorAll('button').forEach(b => b.disabled = false);
+}
+document.querySelectorAll('button').forEach(b => b.onclick = () => { if (!R) return now('이 브라우저는 음성 인식을 지원하지 않아요'); run(b.dataset.t); });
+speechSynthesis.getVoices();
+</script></body></html>
