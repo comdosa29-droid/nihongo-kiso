@@ -7,7 +7,7 @@ const store = {
   set(k, v) { try { localStorage.setItem('jt.' + k, JSON.stringify(v)); } catch {} },
 };
 const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-const APP_VER = '9';
+const APP_VER = '10';
 const DEFAULT_SET = { count: 20, speed: 'normal', repeat: 1, showKo: true, showMean: true, strict: 'normal', auto: true, wait: 10, order: 'seq', voice: '', mic: 'auto', diag: true, grade: 'on' };
 let settings = Object.assign({}, DEFAULT_SET, store.get('settings', {}));
 if (store.get('ver', '') !== APP_VER) { settings.grade = 'on'; settings.mic = 'auto'; settings.diag = true; store.set('ver', APP_VER); store.set('settings', settings); }
@@ -93,7 +93,6 @@ function speak(text, slow = false) {
     let chk;
     const go = () => {
       try {
-        audioMode('playback');
         const busy = speechSynthesis.speaking || speechSynthesis.pending;
         if (busy) speechSynthesis.cancel();
         const run = () => {
@@ -265,7 +264,7 @@ function renderSession() {
       ${showExpect ? (it.lead ? `<div class="small" style="margin-top:6px">${it.lead}</div>` : '') + it.expect.map((l, k) => `<button class="expect ${S.manual ? 'tap' : ''}" data-pick="${k}"><div style="flex:1">${lineHtml(l, it.hide && S.phase !== 'judge')}</div><span class="spk" data-say-slow="${esc(l.jp)}">🔊</span></button>`).join('') : ''}
       ${S.phase === 'paused' ? `<div style="height:10px"></div><button class="btn" style="background:${color()}" data-mic>🎤 누르고 말하기</button>` : ''}
       ${S.phase === 'next' ? `<div style="height:10px"></div><button class="btn" data-next>다음</button>` : ''}
-      ${S.phase === 'listen' ? `<div style="height:10px"></div><button class="btn" style="background:#111" data-force>■ 다 말했어요</button><div class="links"><button data-mic>처음부터 다시 말하기</button><button data-skip>건너뛰기</button></div>` : ''}`;
+      ${S.phase === 'listen' ? `<div class="links"><button data-mic>처음부터 다시 말하기</button><button data-skip>건너뛰기</button></div>` : ''}`;
   }
   $app.innerHTML = `<div class="session"><div class="top"><button class="back" data-close>✕</button><div class="bar"><i style="width:${prog}%;background:${color()}"></i></div><span class="count">${Math.min(S.i + 1, S.items.length)}/${S.items.length}</span></div>
     <div class="chat" id="chat">${msgs}</div><div class="panel">${panel}</div></div>`;
@@ -319,114 +318,64 @@ function recIdle(ms = 1500) {
 }
 function listen(delay = 450) { setTimeout(() => listenNow(), delay); }
 function diag(t) { if (!S) return; S.diag = (S.diag || []).concat(((Date.now() - (S.dt0 || Date.now())) / 1000).toFixed(1) + 's ' + t).slice(-7); if (settings.diag && S.phase !== 'idle' && S.phase !== 'done') renderSession(); }
+// 아이폰에서 3번 연속 성공한 진단 E와 같은 순서로만 듣는다:
+// 인식기 하나(연속 듣기) → 앞 차례가 완전히 꺼진 뒤 start → 확정(isFinal)이 오면 abort → 0.6초 쉬고 채점
+// (말하기 직전 음성 취소·stop()·오디오 모드 전환·꺼지기 전 재시작은 하지 않는다)
 function listenNow(fromTap) {
   if (!S || !S.alive) return;
   if (!Recog) { S.manual = true; S.phase = 'manual'; return setStatus('소리 내어 말한 뒤 문장을 누르세요'); }
-  if (S.tapMode && !fromTap) { S.phase = 'paused'; return setStatus('🎤 버튼을 누르고 말해 주세요'); }
+  if (!fromTap) { S.phase = 'paused'; return setStatus('🎤 버튼을 누르고 말해 주세요'); }
   S.cancel?.();
-  stopSpeech();
-  if (recLive && !fromTap) { recIdle().then(() => listenNow(fromTap)); return; }
-  S.dt0 = Date.now();
-  diag((fromTap ? '탭' : '자동') + ' · ' + (S.fresh ? '새 인식기' : '같은 인식기'));
-  if (!REC || S.fresh) { try { REC && REC.abort(); } catch {} REC = makeRec(); recLive = false; S.fresh = false; }
+  if (recLive) { S.phase = 'judge'; setStatus('잠깐만요…'); recIdle(1500).then(() => setTimeout(() => listenNow(true), 300)); return; }
+  if (!REC) REC = makeRec();
   const r = REC;
   const it = S.items[S.i];
   const token = {}; S.listenToken = token;
-  let handled = false, finishing = false, latest = '', alts = [], quiet, started = false, gotAudio = false, gotResult = false;
-  const t0 = Date.now();
-  const sayMs = Math.max(3500, ((it.expect[0] && it.expect[0].kana) || '').length * 220 + 3000);
-  const maxT = setTimeout(() => decide(), S.tapMode ? 30000 : settings.grade === 'off' ? Math.min(sayMs, settings.wait * 1000 + 800) : settings.wait * 1000 + 800);
-  // 켜지지 않으면: 다음엔 인식기를 새로 만들어 본다
-  const watch = setTimeout(() => {
-    if (handled || started || gotResult) return;
-    diag('안 켜짐'); S.fresh = true; handled = true; clean(); try { r.abort(); } catch {}
-    S.restarts = (S.restarts || 0) + 1;
-    if (!S.tapMode && S.restarts <= 2) return listen(500);
-    S.restarts = 0;
-    if (!S.tapMode) return toTapMode();
-    S.phase = 'paused'; setStatus('마이크가 안 켜졌어요. 🎤 한 번 더 눌러 주세요', 'bad');
-  }, 2000);
-  const clean = () => { clearTimeout(quiet); clearTimeout(maxT); clearTimeout(watch); if (S && S.listenToken === token) S.cancel = S.decide = null; };
-  const shut = () => { try { r.abort(); } catch {} };
+  let finished = false, latest = '', alts = [], quiet = null;
+  S.dt0 = Date.now(); diag('🎤 누름');
   const mine = () => S && S.alive && S.listenToken === token;
-  function decide() {
-    if (handled) return; handled = true; clean(); shut();
-    if (!mine()) return;
-    if (settings.grade === 'off') {
-      S.heard = latest.trim() ? '들린 말: ' + latest : '';
-      S.phase = 'judge'; setStatus(latest.trim() ? '좋아요!' : '다음 문장으로 가요', 'good');
-      return afterAnswer(0, 'good', 1);
-    }
-    if (!latest.trim()) return onSilence();
-    judge(alts.length ? alts : [latest]);
+  const tm = setTimeout(() => fin('시간끝'), 8000);
+  function fin(why) {
+    if (finished) return; finished = true; clearTimeout(tm); clearTimeout(quiet);
+    diag(why); H = {}; try { r.abort(); } catch {}
+    if (S && S.listenToken === token) S.cancel = null;
+    setTimeout(() => {
+      if (!mine()) return;
+      if (!latest.trim()) { S.phase = 'paused'; return setStatus('못 알아들었어요. 🎤 다시 누르고 말해 주세요', 'bad'); }
+      if (settings.grade === 'off') { S.heard = '들린 말: ' + latest; S.phase = 'judge'; setStatus('좋아요!', 'good'); return afterAnswer(0, 'good', 1); }
+      judge(alts.length ? alts : [latest]);
+    }, 600);
   }
-  S.decide = () => {
-    if (handled || finishing) return;
-    if (!S.tapMode) return decide();
-    finishing = true; S.status = '확인하는 중…'; S.tone = ''; renderSession();
-    try { r.stop(); } catch {}
-    setTimeout(decide, 1000);
-  };
-  S.cancel = () => { if (handled) return; handled = true; clean(); shut(); };
+  S.cancel = () => { if (finished) return; finished = true; clearTimeout(tm); clearTimeout(quiet); H = {}; try { r.abort(); } catch {} };
   H = {
-    start() { started = true; diag('켜짐'); },
-    audio() { if (!gotAudio) diag('마이크 열림'); gotAudio = true; },
+    start() { diag('켜짐'); },
+    audio() { diag('마이크'); },
     result(e) {
-      if (handled) return;
-      if (!gotResult) diag('글자 받음');
-      started = gotResult = gotAudio = true; S.restarts = 0;
+      if (finished) return;
       let text = ''; for (let k = 0; k < e.results.length; k++) text += e.results[k][0].transcript;
       const last = e.results[e.results.length - 1]; const prefix = text.slice(0, text.length - last[0].transcript.length);
       const list = []; for (let a = 0; a < last.length; a++) list.push(prefix + last[a].transcript);
+      if (!latest) diag('글자');
       latest = text; alts = list.length ? list : [text];
       S.heard = text; renderSession();
       clearTimeout(quiet);
-      if (S.tapMode) { if (finishing) { clearTimeout(quiet); quiet = setTimeout(decide, 250); } return; } // 버튼을 누를 때까지 판정하지 않는다
-      if (settings.grade === 'off') { quiet = setTimeout(decide, 900); return; }
-      const fin = e.results[e.results.length - 1].isFinal;
-      const ok = alts.some(a => grade(a, it.expect).score >= TH[settings.strict][0]);
-      if (fin) { quiet = setTimeout(decide, ok ? 200 : 700); return; }
-      quiet = setTimeout(decide, ok ? 500 : 1300);
+      if (last.isFinal) quiet = setTimeout(() => fin('확정'), 300);
+      else quiet = setTimeout(() => fin('말 끝남'), 2500); // 확정이 늦게 오면 2.5초 조용할 때 마무리
     },
     error(e) {
-      diag('오류: ' + e.error);
-      if (handled) return;
-      if (['not-allowed', 'service-not-allowed'].includes(e.error)) {
-        handled = true; clean();
-        if (!fromTap) return toTapMode();
+      diag('오류:' + e.error);
+      if (finished) return;
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+        finished = true; clearTimeout(tm); H = {};
         S.manual = true; S.phase = 'manual';
         return setStatus('마이크를 쓸 수 없어요. 설정 > Safari > 마이크를 허용하고, 설정 > 일반 > 키보드 > 받아쓰기를 켜 주세요');
       }
-      if (e.error === 'audio-capture') { S.fresh = true; }
     },
-    end() {
-      if (!started) { diag('꺼짐(이전)'); return; } // 켜지기 전의 꺼짐은 앞 차례 것
-      diag('꺼짐');
-      if (handled) return;
-      if (finishing) return decide();
-      if (S.tapMode) {
-        if (latest.trim()) { S.status = "다 말했으면 '다 말했어요'를 눌러 주세요"; S.tone = ''; renderSession(); return; }
-        handled = true; clean(); S.phase = 'paused'; return setStatus('못 알아들었어요. 🎤 다시 누르고 말해 주세요', 'bad');
-      }
-      if (settings.grade === 'off') {
-        // 아이폰은 말이 끝나면 꺼진다. 말한 시간이 너무 짧으면 남은 말할 시간을 마저 기다린다
-        if (latest.trim() || Date.now() - t0 > 1500) return decide();
-        return; // maxT가 넘겨 준다
-      }
-      if (!latest.trim() && S && S.tapMode) { handled = true; clean(); S.phase = 'paused'; return setStatus('못 알아들었어요. 🎤 다시 누르고 말해 주세요', 'bad'); }
-      if (!latest.trim() && Date.now() - t0 < settings.wait * 1000) { handled = true; clean(); return listen(400); }
-      decide();
-    },
+    end() { fin('꺼짐'); },
   };
-  S.phase = 'listen'; S.heard = ''; S.status = "말해 보세요. 다 말하면 '다 말했어요'를 누르세요"; S.tone = '';
-  audioMode('play-and-record');
-  try { r.start(); recLive = true; diag('start 호출'); }
-  catch (e) {
-    diag('start 실패: ' + (e && e.name));
-    // 아직 앞 차례가 안 끝났다 → 끊고 곧바로 다시, 그래도 안 되면 새 인식기
-    try { r.abort(); } catch {}
-    setTimeout(() => { if (handled || !mine()) return; try { r.start(); diag('다시 start'); } catch (e2) { diag('다시 실패: ' + (e2 && e2.name)); S.fresh = true; } }, 250);
-  }
+  S.phase = 'listen'; S.heard = ''; S.status = '듣고 있어요. 일본어로 말해 보세요'; S.tone = '';
+  try { r.start(); recLive = true; }
+  catch (e) { diag('start 실패:' + (e && e.name)); finished = true; clearTimeout(tm); H = {}; S.phase = 'paused'; setStatus('🎤 한 번 더 눌러 주세요', 'bad'); return; }
   renderSession();
 }
 function toTapMode() {
